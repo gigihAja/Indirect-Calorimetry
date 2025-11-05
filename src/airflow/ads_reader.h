@@ -18,7 +18,7 @@ public:
     void setLPFAlpha(float a) { alpha_ = a; }
     void setClock(uint32_t hz) { i2c_clock_hz_ = hz; }
 
-    // Differential read (A0-A1) with LPF, returns Volt
+    // Differential read (A1-A3) with LPF, returns Volt
     float readDiffVoltFiltered();
 
 private:

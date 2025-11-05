@@ -1,13 +1,9 @@
 #include <Arduino.h>
 #include <math.h>
-#include <Wire.h>
-#include "ads_reader.h"
-#include "calculate.h"
-#include "scd30_sensor.h"
-#include "o2_sensor.h"
-#include "indirect_calorimetry.h"
-
-IndirectCalorimetry ic;
+#include "airflow/ads_reader.h"
+#include "airflow/calculate.h"
+#include "co2/scd30_sensor.h"
+#include "o2/dfrobot_sensor.h"
 
 // ===================== Geometry (SI) =====================
 static constexpr float INLET_DIAMETER_M = 0.0370f;  // 3.7 cm
@@ -17,13 +13,14 @@ static constexpr float AIR_DENSITY = 1.225f;        // kg/m^3
 // ===================== I2C / ADS =====================
 static constexpr int SDA_PIN = 21;
 static constexpr int SCL_PIN = 22;
-ADSReader ads(0x48, GAIN_SIXTEEN, SDA_PIN, SCL_PIN); // A0-A1 diff
+ADSReader ads(0x48, GAIN_TWO, SDA_PIN, SCL_PIN); // A0-A1 diff
 
 // ===================== Button (ZERO + RESET) =====================
 static constexpr int CAL_BUTTON_PIN = 18; // active-LOW
 static constexpr uint32_t DEBOUNCE_MS = 50;
 
 // ===================== MPX10DP Scale =====================
+// Can be set at runtime with "K <Pa>"
 static float SCALE_PA_PER_VOLT = 4000.0f; // Pa/V (placeholder)
 
 // ===================== Filters & thresholds =====================
@@ -32,8 +29,8 @@ static constexpr int MA_WINDOW = 5;
 static constexpr float INACTIVITY_S = 1.0f;
 
 // Fix zero-creep:
-static constexpr float DP_DEADBAND_PA = 0.1f;
-static constexpr float FLOW_IGNORE_ML_S = 20.0f;
+static constexpr float DP_DEADBAND_PA = 0.1f;    // set ΔP=0 if |ΔP|<5 Pa
+static constexpr float FLOW_IGNORE_ML_S = 20.0f; // ignore <100 mL/s for integration/breath
 
 // ===================== Calc object =====================
 Calculate calc(INLET_DIAMETER_M, THROAT_DIAMETER_M, AIR_DENSITY);
@@ -60,10 +57,6 @@ uint32_t lastActiveTick = 0;
 
 float peak_mL_s_5s = 0.0f, sum_mL_s_5s = 0.0f;
 int cnt_5s = 0;
-
-// ====== Tambahan: pembacaan SCD30 & O2 ======
-static uint32_t lastEnvPrintMs = 0;
-static float lastCO2 = NAN, lastT = NAN, lastRH = NAN, lastO2 = NAN;
 
 // ===================== Utils =====================
 float applyMA(float x)
@@ -97,7 +90,7 @@ void doZero()
 {
     Serial.println(F("[ZERO] Mulai... pastikan dua port setara tekanan"));
     float sum = 0.0f;
-    const int N = 1000;
+    const int N = 2000; // increased for steadier zero
     for (int i = 0; i < N; ++i)
     {
         sum += ads.readDiffVoltFiltered();
@@ -134,7 +127,6 @@ void printHelp()
     Serial.println(F("  K <Pa>   : span set SCALE = Pa / Vdiff_now"));
     Serial.println(F("  R        : reset total volume only"));
     Serial.println(F("  P        : print parameters & constants"));
-    Serial.println(F("  OCAL     : O2 calibrate to 20.9%"));
     Serial.println();
 }
 
@@ -188,6 +180,8 @@ void handleSerial()
     while (Serial.available())
     {
         char c = (char)Serial.read();
+        Serial.print("Received: ");
+        Serial.println(c);
         if (c == '\n' || c == '\r')
         {
             if (line.length())
@@ -211,11 +205,6 @@ void handleSerial()
                     else
                         Serial.println(F("[ERR] Format: K <Pa>, contoh: K 500"));
                 }
-                else if (line.equalsIgnoreCase("OCAL"))
-                {
-                    Sensors::O2_calibrate(20.9f);
-                    Serial.println(F("[O2] Calibrate to 20.9% done."));
-                }
                 else
                 {
                     Serial.println(F("[?] Tidak dikenal. Ketik '?' untuk help."));
@@ -234,13 +223,16 @@ void setup()
     delay(100);
     pinMode(CAL_BUTTON_PIN, INPUT_PULLUP);
 
-    Wire.begin(SDA_PIN, SCL_PIN);
     ads.setClock(100000);
     ads.setLPFAlpha(LPF_ALPHA);
 
     Serial.println();
-    Serial.println(F("=== Indirect Calorimetry Reader ==="));
-    Serial.println(F("HW: ESP32 + ADS1115 + MPX10DP + SCD30 + O2"));
+    Serial.println(F("=== Indirect Calorimetry Airflow Reader ==="));
+    Serial.println(F("HW: ESP32 + ADS1115 (A0-A1 diff) + MPX10DP"));
+    Serial.print(F("I2C: SDA="));
+    Serial.print(SDA_PIN);
+    Serial.print(F(" SCL="));
+    Serial.println(SCL_PIN);
 
     if (!ads.beginAuto())
     {
@@ -250,79 +242,23 @@ void setup()
             delay(300);
     }
 
-    if (!Sensors::SCD30_begin(2, true))
-        Serial.println(F("[WARN] SCD30 tidak terdeteksi."));
-    if (!Sensors::O2_begin(0x73))
-        Serial.println(F("[WARN] O2 sensor tidak terdeteksi (addr 0x73)."));
-
     printParams();
+    Serial.println(F("Tips: 1) Tekan D18 saat ΔP=0 untuk ZERO + reset"));
+    Serial.println(F("      2) Beri ΔP known (mis. 500 Pa), lalu ketik: K 500"));
     printHelp();
 
-    doZero();
+    doZero(); // zero awal + reset
     lastMs = millis();
     last_Q_L_s = 0.0f;
     lastActiveTick = xTaskGetTickCount();
     Serial.println(F("Ready.\n"));
-
-    ic.begin(0.2093f, 0.0004f); // udara ambien
 }
-
-// void setup()
-// {
-//     Serial.begin(115200);
-//     delay(500);
-
-//     Serial.println("\n=== I2C SCANNER for ESP32 ===");
-//     Serial.print("SDA pin: ");
-//     Serial.println(SDA_PIN);
-//     Serial.print("SCL pin: ");
-//     Serial.println(SCL_PIN);
-
-//     Wire.begin(SDA_PIN, SCL_PIN);
-
-//     // Optional: tambahkan clock I2C lebih pelan kalau kabel panjang
-//     Wire.setClock(100000); // 100kHz
-//     delay(500);
-
-//     Serial.println("\nScanning for I2C devices...");
-//     byte count = 0;
-
-//     for (byte addr = 1; addr < 127; addr++)
-//     {
-//         Wire.beginTransmission(addr);
-//         byte error = Wire.endTransmission();
-
-//         if (error == 0)
-//         {
-//             Serial.printf("✅ Found device at 0x%02X\n", addr);
-//             count++;
-//         }
-//         else if (error == 4)
-//         {
-//             Serial.printf("⚠️ Unknown error at 0x%02X\n", addr);
-//         }
-//     }
-
-//     if (count == 0)
-//     {
-//         Serial.println("\n❌ No I2C devices found!");
-//         Serial.println("➡️ Cek hal berikut:");
-//         Serial.println("  1. Pastikan SDA/SCL benar (21/22).");
-//         Serial.println("  2. Pastikan GND semua sensor tersambung ke GND ESP32.");
-//         Serial.println("  3. Pastikan sensor diberi daya 3.3V/5V yang sesuai.");
-//         Serial.println("  4. Kalau pakai step-up 2577, ukur output-nya 5.0V stabil.");
-//     }
-//     else
-//     {
-//         Serial.printf("\n🎯 Scan complete: %d device(s) detected.\n", count);
-//     }
-// }
 
 void loop()
 {
     handleSerial();
 
-    // Button ZERO/RESET
+    // Button ZERO/RESET (active LOW) + debounce
     static bool lastBtn = HIGH;
     static uint32_t lastDeb = 0;
     bool b = digitalRead(CAL_BUTTON_PIN);
@@ -336,36 +272,40 @@ void loop()
         {
             doZero();
             armed = false;
-        }
+        } // ZERO + reset total
         if (b == HIGH)
             armed = true;
     }
     lastBtn = b;
 
-    // ΔP & airflow
+    // 1) Vdiff (V) corrected by zeroVolt
     float vdiff = ads.readDiffVoltFiltered() - zeroVolt;
+
+    // 2) Volt -> ΔP (Pa), apply deadband
     float dP_Pa = vdiff * SCALE_PA_PER_VOLT;
     if (fabsf(dP_Pa) < DP_DEADBAND_PA)
         dP_Pa = 0.0f;
     if (dP_Pa < 0)
         dP_Pa = 0;
 
+    // 3) ΔP -> Q (mL/s) [forward]
     float Q_mL_s = calc.airflow_mLs(dP_Pa, 0.0f);
     if (Q_mL_s < FLOW_IGNORE_ML_S)
-        Q_mL_s = 0.0f;
+        Q_mL_s = 0.0f; // ignore tiny flows for integration
     float Q_mL_s_view = applyMA(Q_mL_s);
 
+    // 4) Q -> ΔP (Pa) [inverse] for display cross-check
     float dP_back_Pa = calc.pressure_from_Q_mLs(Q_mL_s);
 
-    // Integrasi volume
+    // 5) Integrate total volume (trapezoid)
     uint32_t nowMs = millis();
     float dt_s = (nowMs - lastMs) / 1000.0f;
     lastMs = nowMs;
-    float Q_L_s = Q_mL_s / 1000.0f;
+    float Q_L_s = Q_mL_s / 1000.0f; // mL/s -> L/s
     totalVolume_L += 0.5f * (last_Q_L_s + Q_L_s) * dt_s;
     last_Q_L_s = Q_L_s;
 
-    // Buffer nafas
+    // 6) breath buffer (only record meaningful flow)
     if (Q_mL_s > 0.0f && breathN < FLOW_BUF_MAX)
     {
         breathBuf[breathN++] = {Q_mL_s, nowMs};
@@ -373,7 +313,7 @@ void loop()
     }
     integrateBreathIfIdle(xTaskGetTickCount());
 
-    // Statistik 5 detik
+    // 7) 5-sec stats
     peak_mL_s_5s = max(peak_mL_s_5s, Q_mL_s);
     sum_mL_s_5s += Q_mL_s;
     cnt_5s++;
@@ -388,32 +328,13 @@ void loop()
         Serial.print(F(" mL/s, Total="));
         Serial.print(totalVolume_L, 3);
         Serial.println(F(" L"));
-        peak_mL_s_5s = sum_mL_s_5s = 0;
+        peak_mL_s_5s = 0;
+        sum_mL_s_5s = 0;
         cnt_5s = 0;
         lastStat = nowMs;
     }
 
-    // ======== Sensor gas ========
-    float co2, t, rh;
-    if (Sensors::SCD30_read(co2, t, rh))
-    {
-        lastCO2 = co2;
-        lastT = t;
-        lastRH = rh;
-        ic.setCO2ppm(co2);
-    }
-    float o2pct;
-    if (Sensors::O2_read(o2pct))
-    {
-        lastO2 = o2pct;
-        ic.setO2Percent(o2pct);
-    }
-
-    // ======== Feed airflow ke IC ========
-    ic.feedAirflow(Q_mL_s);
-    ic.update(nowMs);
-
-    // ======== Print rutin 100ms ========
+    // 8) 10 Hz print
     static uint32_t lastPrint = 0;
     if (nowMs - lastPrint >= 100)
     {
@@ -424,40 +345,12 @@ void loop()
         Serial.print(F("Q="));
         Serial.print(Q_mL_s_view, 0);
         Serial.print(F("mL/s "));
+        Serial.print(F("dP<-Q="));
+        Serial.print(dP_back_Pa, 1);
+        Serial.print(F("Pa "));
         Serial.print(F("V="));
         Serial.print(totalVolume_L, 3);
-        Serial.print(F("L"));
-        Serial.print(F(" | CO2="));
-        if (!isnan(lastCO2))
-            Serial.print(lastCO2, 0);
-        else
-            Serial.print('-');
-        Serial.print(F("ppm O2="));
-        if (!isnan(lastO2))
-            Serial.print(lastO2, 2);
-        else
-            Serial.print('-');
-        Serial.println(F("%"));
-    }
-
-    // ======== Hasil IC tiap 1 menit ========
-    if (ic.minuteReady())
-    {
-        CalorimetryResult r = ic.popResult();
-        Serial.println(F("\n[=== INDIRECT CALORIMETRY RESULT ===]"));
-        Serial.print(F("Start (ms): "));
-        Serial.println(r.t_start_ms);
-        Serial.print(F("VE (L/min): "));
-        Serial.println(r.VE_L_min, 2);
-        Serial.print(F("VO2 (L/min): "));
-        Serial.println(r.VO2_L_min, 3);
-        Serial.print(F("VCO2 (L/min): "));
-        Serial.println(r.VCO2_L_min, 3);
-        Serial.print(F("RQ: "));
-        Serial.println(r.RQ, 2);
-        Serial.print(F("Energy (kcal/min): "));
-        Serial.println(r.kcal_per_min, 3);
-        Serial.println(F("=====================================\n"));
+        Serial.println(F("L"));
     }
 
     delay(10); // ~100 Hz
