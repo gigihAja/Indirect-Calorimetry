@@ -26,6 +26,7 @@ Preferences prefs;
 
 String deviceUID;
 String mqttTopic;
+String currentUserCode;
 
 // ===================== MQTT CONFIG =====================
 const char *MQTT_SERVER = "test.mosquitto.org"; // ubah sesuai broker kamu
@@ -35,15 +36,25 @@ const int MQTT_PORT = 1883;
 String generateUID()
 {
     String uid = "";
-    uid.reserve(6); // avoids memory reallocation
+    uid.reserve(5); // avoids memory reallocation
 
-    for (int i = 0; i < 6; i++)
+    for (int i = 0; i < 5; i++)
     {
         int r = random(1, 7); // gives 1–6
         uid += char('0' + r); // convert to ASCII digit
     }
 
     return uid;
+}
+
+void mqtt_set_user_code(const String &code)
+{
+    currentUserCode = code;
+
+    // Topic sekarang pakai userInputID (code) bukan deviceUID
+    mqttTopic = "indirect_calorimetry/" + code + "/calorie";
+
+    Serial.printf("[MQTT] Topic updated to: %s\n", mqttTopic.c_str());
 }
 
 void initUID()
@@ -155,7 +166,6 @@ void vNextionTask(void *pvParameters)
     {
         // Selalu baca RX dari TJC (kalau ada tombol / event lain)
         tjc_poll();
-
         // Setiap 2000 ms, kirim ulang state terakhir ke layar
         uint32_t now = millis();
         if (now - lastRefresh >= 2000)
