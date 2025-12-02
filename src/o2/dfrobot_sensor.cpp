@@ -5,8 +5,8 @@
 
 // ====== Hardware & I2C ======
 const uint8_t O2_ADDR = 0x73; // alamat I2C sensor O2 kamu (0x73 dari scanner)
-const int SDA_PIN = 21;
-const int SCL_PIN = 22;
+// const int SDA_PIN = 21;
+// const int SCL_PIN = 22;
 
 // ====== Kalibrasi dasar (dari hasil analisis) ======
 // fase turun (eksalasi / O2 turun) -> hasil 2 titik
@@ -60,6 +60,9 @@ uint32_t countFRC = 0;
 
 uint32_t startMillis = 0;
 
+// cache nilai terakhir O2 (persen)
+static float g_last_o2_percent = NAN;
+
 // ====== Helper ======
 static inline float applyCalDown(float raw)
 {
@@ -85,10 +88,10 @@ static inline TrendMode decideMode(float rawNow, float rawPrev, TrendMode prevMo
 
 void dfrobot_sensor_setup()
 {
-    Serial.begin(115200);
+    // Serial.begin(115200);
     delay(200);
 
-    Wire.begin(SDA_PIN, SCL_PIN);
+    // Wire.begin(SDA_PIN, SCL_PIN);
 
     if (!oxygen.begin(O2_ADDR))
     {
@@ -100,13 +103,9 @@ void dfrobot_sensor_setup()
     startMillis = millis();
     currentPhase = PHASE_FRC;
 
-    Serial.println("== O2 CAL: FRC 2 menit + Dua-Mode DOWN/UP ==");
-    Serial.printf("DOWN base: slope=%.6f  offset=%.6f\n", slope_down_base, offset_down_base);
-    Serial.printf("UP   base: slope=%.6f  offset=%.6f\n", slope_up_base, offset_up_base);
-    Serial.printf("FRC duration: %lu ms (%.1f menit)\n",
-                  (unsigned long)FRC_DURATION, FRC_DURATION / 60000.0f);
-    Serial.println("Phase awal: FRC, pakai kalibrasi DOWN saja.\n");
-    Serial.println("Header: raw(%Vol)\tmode\tcorrected(%Vol)");
+    // Pesan sederhana saat masuk fase kalibrasi FRC
+    Serial.println("Kalibrasi Sensor O2 dan Sensor CO2 (FRC ~2 menit)...");
+    Serial.println();
 }
 
 void dfrobot_sensor_loop()
@@ -127,8 +126,11 @@ void dfrobot_sensor_loop()
         sumTrueFRC += corrDown;
         countFRC++;
 
-        // print pakai label FRC (biar keliatan di serial)
-        Serial.printf("%.3f\tFRC\t%.3f\n", rawNow, corrDown);
+        // simpan nilai koreksi ke cache O2
+        g_last_o2_percent = corrDown;
+
+        // Tidak print spam setiap sample lagi di FRC,
+        // cukup pesan di setup (di atas).
 
         // kalau sudah lewat 2 menit dan punya cukup data -> kunci baseline
         if (now - startMillis >= FRC_DURATION && countFRC > 10)
@@ -142,14 +144,8 @@ void dfrobot_sensor_loop()
             offset_down = baseTrue - slope_down * baseRaw;
             offset_up = baseTrue - slope_up * baseRaw;
 
-            Serial.println("\n== FRC PHASE DONE ==");
-            Serial.printf("Samples FRC : %lu\n", (unsigned long)countFRC);
-            Serial.printf("baseRaw     : %.6f %%Vol (rata-rata raw)\n", baseRaw);
-            Serial.printf("baseTrue    : %.6f %%Vol (rata-rata corrected/FRC)\n", baseTrue);
-            Serial.println("Garis kalibrasi di-ANCHOR ke baseline ini:");
-            Serial.printf("  DOWN: corrected = %.6f * raw + %.6f\n", slope_down, offset_down);
-            Serial.printf("  UP  : corrected = %.6f * raw + %.6f\n", slope_up, offset_up);
-            Serial.println("Keduanya melewati (baseRaw, baseTrue). Masuk PHASE_DYNAMIC.\n");
+            Serial.println("Kalibrasi O2 selesai, masuk mode dinamis.");
+            Serial.println();
 
             currentPhase = PHASE_DYNAMIC;
             currentMode = MODE_DOWN; // mulai dari DOWN saja
@@ -165,22 +161,35 @@ void dfrobot_sensor_loop()
 
         // 2) apply kalibrasi sesuai mode, tapi SUDAH di-anchor ke baseline
         float corrected;
-        const char *modeStr;
         if (currentMode == MODE_UP)
         {
             corrected = applyCalUp(rawNow);
-            modeStr = "UP";
         }
         else
         { // MODE_DOWN & MODE_UNKNOWN -> pakai DOWN
             corrected = applyCalDown(rawNow);
-            modeStr = (currentMode == MODE_DOWN) ? "DOWN" : "INIT(DOWN)";
         }
 
-        Serial.printf("%.3f\t%s\t%.3f\n", rawNow, modeStr, corrected);
+        // simpan ke cache nilai O2
+        g_last_o2_percent = corrected;
 
+        // Tidak print per-sample di sini supaya Serial lebih bersih.
         lastRaw = rawNow;
     }
 
     delay(SAMPLE_MS);
+}
+
+// ===== Getter nilai terakhir O2 =====
+bool dfrobot_get_last(float &o2_percent)
+{
+    if (isnan(g_last_o2_percent))
+        return false;
+    o2_percent = g_last_o2_percent;
+    return true;
+}
+
+bool dfrobot_is_frc_done()
+{
+    return (currentPhase == PHASE_DYNAMIC);
 }

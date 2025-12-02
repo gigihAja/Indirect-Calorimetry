@@ -6,8 +6,8 @@
 ///////////////////////
 // PIN & CONSTANTS
 ///////////////////////
-#define I2C_SDA_PIN 21
-#define I2C_SCL_PIN 22
+// #define I2C_SDA_PIN 21
+// #define I2C_SCL_PIN 22
 #define SCD30_I2C_ADDR 0x61
 #define MEAS_INTERVAL_SEC 3 // interval pengukuran di dalam sensor (detik)
 
@@ -17,6 +17,11 @@ Adafruit_SCD30 scd30;
 // hasil kalibrasi dari regresi least squares:
 const float CO2_GAIN = 0.2626736f;  // a
 const float CO2_OFFSET = 391.3472f; // b
+
+// ====== cache nilai terakhir (untuk IC & monitoring) ======
+static float g_last_co2_corr = NAN;
+static float g_last_temp_c = NAN;
+static float g_last_rh_pct = NAN;
 
 ///////////////////////
 // I2C / SENSOR CHECK
@@ -187,8 +192,8 @@ static void handleSerialCommands()
 ///////////////////////
 void scd30_sensor_setup()
 {
-    Serial.begin(115200);
-    delay(1000);
+    // Serial.begin(115200);
+    delay(200);
 
     Serial.println();
     Serial.println(F("==================================="));
@@ -196,30 +201,32 @@ void scd30_sensor_setup()
     Serial.println(F("==================================="));
 
     // Inisialisasi I2C
-    Wire.begin(I2C_SDA_PIN, I2C_SCL_PIN);
-    Serial.print(F("[INIT] I2C mulai di SDA="));
-    Serial.print(I2C_SDA_PIN);
-    Serial.print(F(", SCL="));
-    Serial.println(I2C_SCL_PIN);
+    // Wire.begin(I2C_SDA_PIN, I2C_SCL_PIN);
+    // Serial.print(F("[INIT] I2C mulai di SDA="));
+    // Serial.print(I2C_SDA_PIN);
+    // Serial.print(F(", SCL="));
+    // Serial.println(I2C_SCL_PIN);
 
-    // Cek I2C
-    if (!checkI2C_SCD30())
+    while (true)
     {
-        Serial.println(F("[ERROR] SCD30 tidak terdeteksi. Cek wiring/power!"));
-        while (1)
+        // Cek I2C dulu
+        if (!checkI2C_SCD30())
         {
-            delay(1000); // stop di sini kalau I2C gagal
+            Serial.println(F("[ERROR] SCD30 tidak terdeteksi. Cek wiring/power!"));
         }
-    }
+        else
+        {
+            // Coba inisialisasi SCD30
+            if (scd30.begin())
+            {
+                // Sukses → keluar dari loop retry
+                break;
+            }
+            Serial.println(F("[ERROR] Inisialisasi SCD30 gagal (scd30.begin() return false)."));
+        }
 
-    // Inisialisasi SCD30
-    if (!scd30.begin())
-    {
-        Serial.println(F("[ERROR] Inisialisasi SCD30 gagal (scd30.begin() return false)."));
-        while (1)
-        {
-            delay(1000); // stop di sini kalau init gagal
-        }
+        Serial.println(F("[RETRY] Coba lagi inisialisasi SCD30 dalam 5 detik..."));
+        delay(5000);
     }
 
     // Set interval pengukuran di dalam sensor (min 2 detik)
@@ -266,23 +273,26 @@ void scd30_sensor_loop()
             float temp = scd30.temperature;                   // °C
             float rh = scd30.relative_humidity;               // %
 
-            Serial.print(F("[DATA] CO2 raw = "));
-            Serial.print(co2_raw, 2);
-            Serial.print(F(" ppm, CO2 corrected = "));
-            Serial.print(co2_corr, 2);
-            Serial.println(F(" ppm"));
+            // simpan ke cache untuk IC / main
+            g_last_co2_corr = co2_corr;
+            g_last_temp_c = temp;
+            g_last_rh_pct = rh;
 
-            // Tampilkan temperatur & RH hanya kalau temperatur > 30°C
-            if (temp > 30.0f)
-            {
-                Serial.print(F("       T = "));
-                Serial.print(temp, 2);
-                Serial.print(F(" C, RH = "));
-                Serial.print(rh, 2);
-                Serial.println(F(" %"));
-            }
+            // Serial.print(F("CO2 = "));
+            // Serial.print(co2_corr, 2);
+            // Serial.println(F(" ppm"));
 
-            Serial.println();
+            //     // Tampilkan temperatur & RH hanya kalau temperatur > 30°C
+            //     if (temp > 30.0f)
+            //     {
+            //         Serial.print(F("       T = "));
+            //         Serial.print(temp, 2);
+            //         Serial.print(F(" C, RH = "));
+            //         Serial.print(rh, 2);
+            //         Serial.println(F(" %"));
+            //     }
+
+            //     Serial.println();
         }
         else
         {
@@ -291,8 +301,19 @@ void scd30_sensor_loop()
     }
 
     // 2) Cek command dari Serial
-    handleSerialCommands();
+    // handleSerialCommands();
 
     // kecilkan beban CPU & traffic I2C
     delay(100);
+}
+
+// ===== Getter nilai terakhir =====
+bool scd30_get_last(float &co2_ppm, float &temp_c, float &rh_pct)
+{
+    if (isnan(g_last_co2_corr))
+        return false; // belum ada data
+    co2_ppm = g_last_co2_corr;
+    temp_c = g_last_temp_c;
+    rh_pct = g_last_rh_pct;
+    return true;
 }

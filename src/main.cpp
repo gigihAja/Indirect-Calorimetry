@@ -1,357 +1,282 @@
 #include <Arduino.h>
+#include <Wire.h>
+#include <WiFi.h>
+#include <WiFiManager.h>
+#include <PubSubClient.h>
+#include <Preferences.h>
 #include <math.h>
-#include "airflow/ads_reader.h"
-#include "airflow/calculate.h"
+
+#include "airflow/airflow_manager.h"
 #include "co2/scd30_sensor.h"
 #include "o2/dfrobot_sensor.h"
+#include "indirect-calorimetry/indirect_calorimetry.h"
+#include "screen/nextion.h"
 
-// ===================== Geometry (SI) =====================
-static constexpr float INLET_DIAMETER_M = 0.0370f;  // 3.7 cm
-static constexpr float THROAT_DIAMETER_M = 0.0150f; // 1.5 cm
-static constexpr float AIR_DENSITY = 1.225f;        // kg/m^3
+// ===================== Global Objects =====================
+IndirectCalorimetry ic;
+static bool icInitialized = false;
 
-// ===================== I2C / ADS =====================
-static constexpr int SDA_PIN = 21;
-static constexpr int SCL_PIN = 22;
-ADSReader ads(0x48, GAIN_TWO, SDA_PIN, SCL_PIN); // A0-A1 diff
+volatile float last_CO2_ppm = NAN;
+volatile float last_O2_pct = NAN;
+AirflowSample lastAirflow;
 
-// ===================== Button (ZERO + RESET) =====================
-static constexpr int CAL_BUTTON_PIN = 18; // active-LOW
-static constexpr uint32_t DEBOUNCE_MS = 50;
+WiFiClient espClient;
+PubSubClient mqttClient(espClient);
+Preferences prefs;
 
-// ===================== MPX10DP Scale =====================
-// Can be set at runtime with "K <Pa>"
-static float SCALE_PA_PER_VOLT = 4000.0f; // Pa/V (placeholder)
+String deviceUID;
+String mqttTopic;
 
-// ===================== Filters & thresholds =====================
-static constexpr float LPF_ALPHA = 0.2f;
-static constexpr int MA_WINDOW = 5;
-static constexpr float INACTIVITY_S = 1.0f;
+// ===================== MQTT CONFIG =====================
+const char *MQTT_SERVER = "test.mosquitto.org"; // ubah sesuai broker kamu
+const int MQTT_PORT = 1883;
 
-// Fix zero-creep:
-static constexpr float DP_DEADBAND_PA = 0.1f;    // set ΔP=0 if |ΔP|<5 Pa
-static constexpr float FLOW_IGNORE_ML_S = 20.0f; // ignore <100 mL/s for integration/breath
-
-// ===================== Calc object =====================
-Calculate calc(INLET_DIAMETER_M, THROAT_DIAMETER_M, AIR_DENSITY);
-
-// ===================== State =====================
-float zeroVolt = 0.0f;
-float totalVolume_L = 0.0f;
-float last_Q_L_s = 0.0f;
-uint32_t lastMs = 0;
-
-float maBuf[MA_WINDOW];
-int maIdx = 0;
-bool maFull = false;
-
-struct Sample
+// ===================== UID GENERATOR =====================
+String generateUID()
 {
-    float flow_mL_s;
-    uint32_t ms;
-};
-static const size_t FLOW_BUF_MAX = 1024;
-Sample breathBuf[FLOW_BUF_MAX];
-size_t breathN = 0;
-uint32_t lastActiveTick = 0;
+    String uid = "";
+    uid.reserve(6); // avoids memory reallocation
 
-float peak_mL_s_5s = 0.0f, sum_mL_s_5s = 0.0f;
-int cnt_5s = 0;
-
-// ===================== Utils =====================
-float applyMA(float x)
-{
-    maBuf[maIdx] = x;
-    maIdx = (maIdx + 1) % MA_WINDOW;
-    if (maIdx == 0)
-        maFull = true;
-    float s = 0;
-    int n = maFull ? MA_WINDOW : maIdx;
-    if (n <= 0)
-        return x;
-    for (int i = 0; i < n; ++i)
-        s += maBuf[i];
-    return s / n;
-}
-
-void clearSession()
-{
-    totalVolume_L = 0.0f;
-    last_Q_L_s = 0.0f;
-    breathN = 0;
-    peak_mL_s_5s = 0.0f;
-    sum_mL_s_5s = 0.0f;
-    cnt_5s = 0;
-    Serial.println(F("[RESET] total volume & buffers cleared"));
-}
-
-// Zero offset (avg) + RESET totals
-void doZero()
-{
-    Serial.println(F("[ZERO] Mulai... pastikan dua port setara tekanan"));
-    float sum = 0.0f;
-    const int N = 2000; // increased for steadier zero
-    for (int i = 0; i < N; ++i)
+    for (int i = 0; i < 6; i++)
     {
-        sum += ads.readDiffVoltFiltered();
-        delay(5);
+        int r = random(1, 7); // gives 1–6
+        uid += char('0' + r); // convert to ASCII digit
     }
-    zeroVolt = sum / N;
-    Serial.print(F("[ZERO] zeroVolt="));
-    Serial.print(zeroVolt, 6);
-    Serial.println(F(" V"));
-    clearSession();
+
+    return uid;
 }
 
-// Span: set SCALE Pa/V using current Vdiff at known Pa
-void applySpanFromPa(float known_Pa)
+void initUID()
 {
-    float vdiff = ads.readDiffVoltFiltered() - zeroVolt;
-    if (fabsf(vdiff) < 1e-6f)
+    prefs.begin("ic-config", false);
+    deviceUID = prefs.getString("uid", "");
+    if (deviceUID.isEmpty())
     {
-        Serial.println(F("[SPAN] Vdiff ~0 V. Naikkan ΔP lalu ulangi."));
-        return;
+        deviceUID = generateUID();
+        prefs.putString("uid", deviceUID);
     }
-    SCALE_PA_PER_VOLT = known_Pa / vdiff;
-    Serial.print(F("[SPAN] Set SCALE_PA_PER_VOLT = "));
-    Serial.print(SCALE_PA_PER_VOLT, 2);
-    Serial.println(F(" Pa/V"));
+    prefs.end();
+
+    mqttTopic = "indirect_calorimetry/" + deviceUID + "/calorie";
+    Serial.printf("[UID] This device UID: %s\n", deviceUID.c_str());
+    Serial.printf("[MQTT Topic] %s\n", mqttTopic.c_str());
 }
 
-void printHelp()
+// ===================== MQTT HANDLER =====================
+void reconnectMQTT()
 {
-    Serial.println();
-    Serial.println(F("Commands:"));
-    Serial.println(F("  ?        : help"));
-    Serial.println(F("  Z        : ZERO + reset total volume"));
-    Serial.println(F("  K <Pa>   : span set SCALE = Pa / Vdiff_now"));
-    Serial.println(F("  R        : reset total volume only"));
-    Serial.println(F("  P        : print parameters & constants"));
-    Serial.println();
-}
-
-void printParams()
-{
-    Serial.println(F("==== PARAMETER ===="));
-    Serial.print(F("Inlet Dia  (m): "));
-    Serial.println(INLET_DIAMETER_M, 6);
-    Serial.print(F("Throat Dia (m): "));
-    Serial.println(THROAT_DIAMETER_M, 6);
-    Serial.print(F("Air density  : "));
-    Serial.println(AIR_DENSITY, 3);
-    Serial.print(F("Scale Pa/V   : "));
-    Serial.println(SCALE_PA_PER_VOLT, 2);
-    Serial.print(F("K (mL/s)/sqrt(Pa): "));
-    Serial.println(calc.k_mLs(), 3);
-    Serial.println(F("==================="));
-}
-
-void integrateBreathIfIdle(uint32_t nowTick)
-{
-    float idle_s = (nowTick - lastActiveTick) * portTICK_PERIOD_MS / 1000.0f;
-    if (breathN >= 2 && idle_s >= INACTIVITY_S)
+    while (!mqttClient.connected())
     {
-        double mL = 0.0;
-        for (size_t i = 1; i < breathN; ++i)
+        Serial.print("[MQTT] Connecting...");
+        if (mqttClient.connect(deviceUID.c_str()))
         {
-            double dt = (breathBuf[i].ms - breathBuf[i - 1].ms) / 1000.0;
-            mL += 0.5 * (breathBuf[i - 1].flow_mL_s + breathBuf[i].flow_mL_s) * dt;
-        }
-        float L = mL / 1000.0f;
-        totalVolume_L += L;
-
-        float peakThis = 0.0f;
-        for (size_t i = 0; i < breathN; ++i)
-            if (breathBuf[i].flow_mL_s > peakThis)
-                peakThis = breathBuf[i].flow_mL_s;
-
-        Serial.print(F("[BREATH] Vol="));
-        Serial.print(L, 3);
-        Serial.print(F(" L, Peak="));
-        Serial.print(peakThis, 0);
-        Serial.println(F(" mL/s"));
-        breathN = 0;
-    }
-}
-
-void handleSerial()
-{
-    static String line;
-    while (Serial.available())
-    {
-        char c = (char)Serial.read();
-        Serial.print("Received: ");
-        Serial.println(c);
-        if (c == '\n' || c == '\r')
-        {
-            if (line.length())
-            {
-                line.trim();
-                if (line.equalsIgnoreCase("?"))
-                    printHelp();
-                else if (line.equalsIgnoreCase("Z"))
-                    doZero();
-                else if (line.equalsIgnoreCase("R"))
-                {
-                    clearSession();
-                }
-                else if (line.equalsIgnoreCase("P"))
-                    printParams();
-                else if (line.startsWith("K "))
-                {
-                    float pa = line.substring(2).toFloat();
-                    if (pa > 0)
-                        applySpanFromPa(pa);
-                    else
-                        Serial.println(F("[ERR] Format: K <Pa>, contoh: K 500"));
-                }
-                else
-                {
-                    Serial.println(F("[?] Tidak dikenal. Ketik '?' untuk help."));
-                }
-                line = "";
-            }
+            Serial.println("connected!");
         }
         else
-            line += c;
+        {
+            Serial.print("failed, rc=");
+            Serial.print(mqttClient.state());
+            Serial.println(" retrying in 2s");
+            delay(2000);
+        }
     }
 }
 
+// ===================== FreeRTOS Tasks =====================
+void vCO2SensorTask(void *pvParameters)
+{
+    for (;;)
+    {
+        scd30_sensor_loop();
+        float co2_ppm, t, rh;
+        if (scd30_get_last(co2_ppm, t, rh))
+        {
+            last_CO2_ppm = co2_ppm;
+            if (icInitialized)
+                ic.setCO2ppm(co2_ppm);
+        }
+        vTaskDelay(pdMS_TO_TICKS(50)); // 20 Hz
+    }
+}
+
+void vO2SensorTask(void *pvParameters)
+{
+    for (;;)
+    {
+        dfrobot_sensor_loop();
+        float o2_pct;
+        if (dfrobot_get_last(o2_pct))
+        {
+            last_O2_pct = o2_pct;
+            if (icInitialized)
+                ic.setO2Percent(o2_pct);
+        }
+        vTaskDelay(pdMS_TO_TICKS(50)); // 20 Hz
+    }
+}
+
+void vAirflowTask(void *pvParameters)
+{
+    for (;;)
+    {
+        AirflowSample af = airflow_update();
+        lastAirflow = af;
+
+        if (icInitialized && airflow_minute_volume_ready())
+        {
+            float minute_volume_L, duration_s;
+            airflow_pop_minute_volume(minute_volume_L, duration_s);
+            ic.setMinuteVolume(minute_volume_L, duration_s);
+        }
+
+        vTaskDelay(pdMS_TO_TICKS(20)); // 50 Hz
+    }
+}
+
+void vICTask(void *pvParameters)
+{
+    for (;;)
+    {
+        if (icInitialized)
+        {
+            ic.update(lastAirflow.nowMs);
+        }
+        vTaskDelay(pdMS_TO_TICKS(10));
+    }
+}
+
+void vNextionTask(void *pvParameters)
+{
+    (void)pvParameters;
+
+    uint32_t lastRefresh = 0;
+
+    for (;;)
+    {
+        // Selalu baca RX dari TJC (kalau ada tombol / event lain)
+        tjc_poll();
+
+        // Setiap 2000 ms, kirim ulang state terakhir ke layar
+        uint32_t now = millis();
+        if (now - lastRefresh >= 2000)
+        {
+            tjc_apply_last_state();
+            lastRefresh = now;
+        }
+
+        // Jangan terlalu sering, cukup 100 ms
+        vTaskDelay(pdMS_TO_TICKS(100));
+    }
+}
+
+void vPrintAndMQTTTask(void *pvParameters)
+{
+    uint32_t lastPrint = 0;
+    uint32_t lastICPrintMs = 0;
+
+    for (;;)
+    {
+        uint32_t nowMs = lastAirflow.nowMs;
+
+        // Reconnect MQTT if needed
+        if (!mqttClient.connected())
+            reconnectMQTT();
+        mqttClient.loop();
+
+        // Print live data every 100 ms
+        if (nowMs - lastPrint >= 100)
+        {
+            lastPrint = nowMs;
+            if (dfrobot_is_frc_done())
+            {
+                Serial.printf(
+                    "%8lu | %7.1f | %10.1f | %7.3f | %9.0f | %6.3f\n",
+                    (unsigned long)nowMs,
+                    lastAirflow.dP_Pa,
+                    lastAirflow.flow_mL_s_view,
+                    lastAirflow.totalVolume_L,
+                    last_CO2_ppm,
+                    last_O2_pct);
+            }
+        }
+
+        // Publish IC result every 1 minute result ready
+        if (icInitialized && ic.minuteReady())
+        {
+            CalorimetryResult r = ic.popResult();
+
+            // Print to Serial
+            Serial.println(F("\n[=== INDIRECT CALORIMETRY RESULT ===]"));
+            Serial.printf("VE   : %.2f L/min\n", r.VE_L_min);
+            Serial.printf("VO2  : %.3f L/min\n", r.VO2_L_min);
+            Serial.printf("VCO2 : %.3f L/min\n", r.VCO2_L_min);
+            Serial.printf("RQ   : %.2f\n", r.RQ);
+            Serial.printf("kcal : %.3f kcal/min\n", r.kcal_per_min);
+
+            // Publish to MQTT
+            char payload[128];
+            snprintf(payload, sizeof(payload),
+                     "{\"uid\":\"%s\",\"VE\":%.2f,\"VO2\":%.3f,\"VCO2\":%.3f,\"RQ\":%.2f,\"kcal\":%.3f}",
+                     deviceUID.c_str(),
+                     r.VE_L_min,
+                     r.VO2_L_min,
+                     r.VCO2_L_min,
+                     r.RQ,
+                     r.kcal_per_min);
+
+            mqttClient.publish(mqttTopic.c_str(), payload);
+            Serial.println(F("[MQTT] Calorimetry result published."));
+            tjc_update_from_ic(&r, true);
+        }
+
+        vTaskDelay(pdMS_TO_TICKS(100));
+    }
+}
+
+// ===================== SETUP =====================
 void setup()
 {
     Serial.begin(115200);
-    delay(100);
-    pinMode(CAL_BUTTON_PIN, INPUT_PULLUP);
+    delay(500);
 
-    ads.setClock(100000);
-    ads.setLPFAlpha(LPF_ALPHA);
+    Serial.println(F("\n=== Indirect Calorimetry System (WiFi + MQTT + RTOS) ==="));
 
-    Serial.println();
-    Serial.println(F("=== Indirect Calorimetry Airflow Reader ==="));
-    Serial.println(F("HW: ESP32 + ADS1115 (A0-A1 diff) + MPX10DP"));
-    Serial.print(F("I2C: SDA="));
-    Serial.print(SDA_PIN);
-    Serial.print(F(" SCL="));
-    Serial.println(SCL_PIN);
+    Wire.begin(21, 22);
+    Wire.setClock(100000);
+    delay(500);
 
-    if (!ads.beginAuto())
-    {
-        Serial.println(F("[ERR] ADS1115 not found. Cek wiring & ADDR (0x48..0x4B)."));
-        ads.i2cScan();
-        while (1)
-            delay(300);
-    }
+    tjc_setup();
+    scd30_sensor_setup();
+    delay(500);
+    dfrobot_sensor_setup();
+    airflow_setup();
 
-    printParams();
-    Serial.println(F("Tips: 1) Tekan D18 saat ΔP=0 untuk ZERO + reset"));
-    Serial.println(F("      2) Beri ΔP known (mis. 500 Pa), lalu ketik: K 500"));
-    printHelp();
+    float FiO2 = 0.2093f;
+    float FiCO2 = 0.0004f;
+    ic.begin(FiO2, FiCO2);
+    icInitialized = true;
 
-    doZero(); // zero awal + reset
-    lastMs = millis();
-    last_Q_L_s = 0.0f;
-    lastActiveTick = xTaskGetTickCount();
-    Serial.println(F("Ready.\n"));
+    initUID();
+
+    // --- WiFi Manager ---
+    WiFiManager wm;
+    wm.autoConnect("ICalorimetry_AP");
+    Serial.print("[WiFi] Connected. IP: ");
+    Serial.println(WiFi.localIP());
+
+    // --- MQTT Setup ---
+    mqttClient.setServer(MQTT_SERVER, MQTT_PORT);
+
+    // --- Tasks ---
+    xTaskCreatePinnedToCore(vCO2SensorTask, "CO2Task", 4096, nullptr, 2, nullptr, 1);
+    xTaskCreatePinnedToCore(vO2SensorTask, "O2Task", 4096, nullptr, 2, nullptr, 1);
+    xTaskCreatePinnedToCore(vAirflowTask, "AirflowTask", 4096, nullptr, 2, nullptr, 1);
+    xTaskCreatePinnedToCore(vICTask, "ICTask", 4096, nullptr, 1, nullptr, 1);
+    xTaskCreatePinnedToCore(vPrintAndMQTTTask, "PrintMQTTTask", 8192, nullptr, 1, nullptr, 1);
+    xTaskCreatePinnedToCore(vNextionTask, "NextionTask", 8192, nullptr, 2, nullptr, 1);
 }
 
 void loop()
 {
-    handleSerial();
-
-    // Button ZERO/RESET (active LOW) + debounce
-    static bool lastBtn = HIGH;
-    static uint32_t lastDeb = 0;
-    bool b = digitalRead(CAL_BUTTON_PIN);
-    uint32_t now = millis();
-    if (b != lastBtn)
-        lastDeb = now;
-    if (now - lastDeb > DEBOUNCE_MS)
-    {
-        static bool armed = true;
-        if (b == LOW && armed)
-        {
-            doZero();
-            armed = false;
-        } // ZERO + reset total
-        if (b == HIGH)
-            armed = true;
-    }
-    lastBtn = b;
-
-    // 1) Vdiff (V) corrected by zeroVolt
-    float vdiff = ads.readDiffVoltFiltered() - zeroVolt;
-
-    // 2) Volt -> ΔP (Pa), apply deadband
-    float dP_Pa = vdiff * SCALE_PA_PER_VOLT;
-    if (fabsf(dP_Pa) < DP_DEADBAND_PA)
-        dP_Pa = 0.0f;
-    if (dP_Pa < 0)
-        dP_Pa = 0;
-
-    // 3) ΔP -> Q (mL/s) [forward]
-    float Q_mL_s = calc.airflow_mLs(dP_Pa, 0.0f);
-    if (Q_mL_s < FLOW_IGNORE_ML_S)
-        Q_mL_s = 0.0f; // ignore tiny flows for integration
-    float Q_mL_s_view = applyMA(Q_mL_s);
-
-    // 4) Q -> ΔP (Pa) [inverse] for display cross-check
-    float dP_back_Pa = calc.pressure_from_Q_mLs(Q_mL_s);
-
-    // 5) Integrate total volume (trapezoid)
-    uint32_t nowMs = millis();
-    float dt_s = (nowMs - lastMs) / 1000.0f;
-    lastMs = nowMs;
-    float Q_L_s = Q_mL_s / 1000.0f; // mL/s -> L/s
-    totalVolume_L += 0.5f * (last_Q_L_s + Q_L_s) * dt_s;
-    last_Q_L_s = Q_L_s;
-
-    // 6) breath buffer (only record meaningful flow)
-    if (Q_mL_s > 0.0f && breathN < FLOW_BUF_MAX)
-    {
-        breathBuf[breathN++] = {Q_mL_s, nowMs};
-        lastActiveTick = xTaskGetTickCount();
-    }
-    integrateBreathIfIdle(xTaskGetTickCount());
-
-    // 7) 5-sec stats
-    peak_mL_s_5s = max(peak_mL_s_5s, Q_mL_s);
-    sum_mL_s_5s += Q_mL_s;
-    cnt_5s++;
-    static uint32_t lastStat = 0;
-    if (nowMs - lastStat >= 5000)
-    {
-        float avg5 = (cnt_5s > 0) ? (sum_mL_s_5s / cnt_5s) : 0.0f;
-        Serial.print(F("[STAT 5s] Peak="));
-        Serial.print(peak_mL_s_5s, 0);
-        Serial.print(F(" mL/s, Avg="));
-        Serial.print(avg5, 0);
-        Serial.print(F(" mL/s, Total="));
-        Serial.print(totalVolume_L, 3);
-        Serial.println(F(" L"));
-        peak_mL_s_5s = 0;
-        sum_mL_s_5s = 0;
-        cnt_5s = 0;
-        lastStat = nowMs;
-    }
-
-    // 8) 10 Hz print
-    static uint32_t lastPrint = 0;
-    if (nowMs - lastPrint >= 100)
-    {
-        lastPrint = nowMs;
-        Serial.print(F("dP="));
-        Serial.print(dP_Pa, 0);
-        Serial.print(F("Pa "));
-        Serial.print(F("Q="));
-        Serial.print(Q_mL_s_view, 0);
-        Serial.print(F("mL/s "));
-        Serial.print(F("dP<-Q="));
-        Serial.print(dP_back_Pa, 1);
-        Serial.print(F("Pa "));
-        Serial.print(F("V="));
-        Serial.print(totalVolume_L, 3);
-        Serial.println(F("L"));
-    }
-
-    delay(10); // ~100 Hz
+    vTaskDelay(portMAX_DELAY);
 }

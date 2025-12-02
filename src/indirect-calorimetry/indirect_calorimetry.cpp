@@ -12,20 +12,52 @@ void IndirectCalorimetry::begin(float FiO2, float FiCO2)
 {
     FiO2_ = FiO2;
     FiCO2_ = FiCO2;
+
     win_start_ = millis();
     minute_start_ = win_start_;
-    flow_sum_mL_s_ = 0.0;
-    flow_count_ = 0;
+
+    // flow_sum_mL_s_ = 0.0;  // DEPRECATED
+    // flow_count_     = 0;    // DEPRECATED
+
     seg_count_ = 0;
-    sum_VE_L_min_ = sum_VO2_L_min_ = sum_VCO2_L_min_ = 0.0;
+    sum_FeO2_ = 0.0;
+    sum_FeCO2_ = 0.0;
+    minute_VE_L_min_ = NAN;
+    have_minute_volume_ = false;
+
     minute_ready_ = false;
     last_result_ = {};
 }
 
-void IndirectCalorimetry::feedAirflow(float flow_mL_s)
+//
+// ======= MINUTE VOLUME (BARU) =======
+//
+void IndirectCalorimetry::setMinuteVolume(float minute_volume_L, float duration_s)
 {
-    flow_sum_mL_s_ += flow_mL_s;
-    flow_count_++;
+    if (duration_s <= 0.0f)
+        duration_s = 60.0f; // fallback
+
+    float duration_min = duration_s / 60.0f;
+    if (duration_min <= 0.0f)
+        duration_min = 1.0f; // safety
+
+    // VE = total volume (L) / durasi (menit)
+    minute_VE_L_min_ = minute_volume_L / duration_min;
+    have_minute_volume_ = true;
+
+    // Coba finalize kalau gas (3×20s) sudah siap
+    finalizeMinuteIfReady();
+}
+
+//
+// ======= FLOW (DEPRECATED) =======
+//
+void IndirectCalorimetry::feedAirflow(float /*flow_mL_s*/)
+{
+    // Versi baru: VE tidak lagi dihitung dari flow di sini.
+    // Fungsi ini dibiarkan NO-OP agar kode lama tetap kompatibel.
+    // flow_sum_mL_s_ += flow_mL_s;
+    // flow_count_++;
 }
 
 void IndirectCalorimetry::setO2Percent(float o2_percent)
@@ -48,55 +80,55 @@ void IndirectCalorimetry::update(uint32_t now_ms)
     }
 }
 
+//
+// ======= WINDOW 20 DETIK: hanya urus GAS =======
+//
 void IndirectCalorimetry::closeWindow20s(uint32_t now_ms)
 {
-    // Rata-rata airflow (mL/s)
-    float avg_flow_mL_s = (flow_count_ > 0)
-                              ? (float)(flow_sum_mL_s_ / (double)flow_count_)
-                              : 0.0f;
-
     // Snapshot gas ekspirasi (pakai nilai terakhir kalau belum ada)
-    snap_O2_frac_ = isnan(FeO2_) ? 0.2093f : FeO2_;
-    snap_CO2_frac_ = isnan(FeCO2_) ? 0.0004f : FeCO2_;
+    snap_O2_frac_ = isnan(FeO2_) ? FiO2_ : FeO2_;
+    snap_CO2_frac_ = isnan(FeCO2_) ? FiCO2_ : FeCO2_;
 
-    // Konversi ke ventilasi (L/min)
-    float VE_L_min = (avg_flow_mL_s * 0.001f) * 60.0f;
-
-    // Hitung VO2 & VCO2 berdasarkan beda fraksi gas
-    float VO2_L_min = VE_L_min * (FiO2_ - snap_O2_frac_);
-    float VCO2_L_min = VE_L_min * (snap_CO2_frac_ - FiCO2_);
-
-    if (VO2_L_min < 0)
-        VO2_L_min = 0;
-    if (VCO2_L_min < 0)
-        VCO2_L_min = 0;
-
-    // Akumulasi data untuk 1 menit
+    // Akumulasi untuk rata-rata 1 menit (3×20 detik)
     if (seg_count_ == 0)
-        minute_start_ = win_start_;
+        minute_start_ = win_start_; // waktu mulai menit baru
 
-    sum_VE_L_min_ += VE_L_min;
-    sum_VO2_L_min_ += VO2_L_min;
-    sum_VCO2_L_min_ += VCO2_L_min;
+    sum_FeO2_ += snap_O2_frac_;
+    sum_FeCO2_ += snap_CO2_frac_;
     seg_count_++;
 
-    // Reset akumulator 20 detik
+    // Reset window waktu
     win_start_ = now_ms;
-    flow_sum_mL_s_ = 0.0;
-    flow_count_ = 0;
 
-    // Tutup hasil per menit setelah 3 segmen (60 detik)
+    // Coba finalize kalau sudah 3 segmen & minute volume sudah ada
     finalizeMinuteIfReady();
 }
 
 void IndirectCalorimetry::finalizeMinuteIfReady()
 {
+    // Butuh 3 window (±60 detik) dan minute volume dari main
     if (seg_count_ < 3)
         return;
+    if (!have_minute_volume_)
+        return;
 
-    float VE = (float)(sum_VE_L_min_ / 3.0);
-    float VO2 = (float)(sum_VO2_L_min_ / 3.0);
-    float VCO2 = (float)(sum_VCO2_L_min_ / 3.0);
+    // Rata-rata fraksi gas untuk menit ini
+    float FeO2_avg = (float)(sum_FeO2_ / (double)seg_count_);
+    float FeCO2_avg = (float)(sum_FeCO2_ / (double)seg_count_);
+
+    // Haldane correction ratio (pakai rata-rata FeCO2 menit)
+    float haldane_ratio = (1.0f - FiCO2_) / (1.0f - FeCO2_avg);
+
+    // Minute volume (VE) sudah dalam L/min
+    float VE = minute_VE_L_min_;
+    float VO2 = VE * (FiO2_ - FeO2_avg * haldane_ratio);
+    float VCO2 = VE * (FeCO2_avg - FiCO2_);
+
+    if (VO2 < 0.0f)
+        VO2 = 0.0f;
+    if (VCO2 < 0.0f)
+        VCO2 = 0.0f;
+
     float RQ = (VO2 > 1e-6f) ? (VCO2 / VO2) : NAN;
     float kcal = weir_kcal_per_min(VO2, VCO2);
 
@@ -111,7 +143,10 @@ void IndirectCalorimetry::finalizeMinuteIfReady()
 
     // Reset untuk menit berikutnya
     seg_count_ = 0;
-    sum_VE_L_min_ = sum_VO2_L_min_ = sum_VCO2_L_min_ = 0.0;
+    sum_FeO2_ = 0.0;
+    sum_FeCO2_ = 0.0;
+    minute_VE_L_min_ = NAN;
+    have_minute_volume_ = false;
 }
 
 CalorimetryResult IndirectCalorimetry::popResult()
