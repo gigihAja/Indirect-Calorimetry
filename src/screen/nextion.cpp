@@ -20,6 +20,19 @@ static float s_ve = 0.0f;
 static bool s_userValid = false;
 static String s_userName;
 static String s_userNote;
+static String s_userInputID = ""; // ID yang dimasukkin user (415126)
+static String s_userFirebaseUid;  // UID Firebase Auth dari Firestore
+
+// ===================== STATE WORKOUT SESSION =====================
+static bool s_sessionActive = false;
+static bool s_sessionRunning = false;
+static uint32_t s_sessionStartMs = 0;
+static uint32_t s_sessionAccumMs = 0;     // total ms (termasuk stop-start)
+static String s_sessionActivity = "rest"; // default
+
+static void workout_start();
+static void workout_stop();
+static void workout_finish();
 
 // ===================== HELPER KIRIM PERINTAH =====================
 
@@ -108,95 +121,193 @@ void tjc_setup()
 
 void tjc_poll()
 {
-    // Mirip contoh bridge: variabel global untuk kumpulkan ID dari Nextion
-    static String userInputID = ""; // kumpulan digit '1'..'6'
+    // pakai global s_userInputID
 
-    // Kalau ada data dari TJC (Serial2)
     if (tjc.available())
     {
-        // Baca satu "baris" sampai '\n' seperti di kode referensi
         String data = tjc.readStringUntil('\n');
 
-        // Buat debugging mentah (optional)
-        Serial.print("[TJC RAW LINE] ");
-        Serial.println(data);
+        String cleanData = "";
+        for (int i = 0; i < data.length(); i++)
+        {
+            if (isalnum(data[i]))
+            {
+                cleanData += data[i]; // Hanya tambahkan karakter alfanumerik
+            }
+        }
 
-        // Jika data valid, proses
+        Serial.print("[TJC RAW LINE] ");
+        Serial.println(cleanData);
+
         if (data.length() > 0)
         {
-            data.trim(); // buang spasi / \r kalau ada
+            data.trim();
 
-            // === kalau data == "do" → sama persis seperti referensi kamu ===
+            // ==== HANDLE PERINTAH START / STOP / FINISH + ACTIVITY ====
+            // karena data dari TJC ada karakter aneh, kita pakai indexOf
+            if (data.indexOf("start") != -1)
+            {
+                Serial.println("[TJC] start detected");
+                workout_start();
+                return;
+            }
+            if (data.indexOf("stop") != -1)
+            {
+                Serial.println("[TJC] stop detected");
+                workout_stop();
+                return;
+            }
+            if (data.indexOf("fi") != -1) // "fi" untuk finished
+            {
+                Serial.println("[TJC] finish detected");
+                // cek juga kalau ada activity=xxx di string yang sama
+                int idx = data.indexOf("activity=");
+                if (idx != -1)
+                {
+                    String act = data.substring(idx + 9); // setelah "activity="
+                    act.trim();
+                    s_sessionActivity = act;
+                    Serial.print("[TJC] activity = ");
+                    Serial.println(s_sessionActivity);
+                }
+                workout_finish();
+                return;
+            }
+
+            int actIdx = data.indexOf("activity=");
+            if (actIdx != -1)
+            {
+                String act = data.substring(actIdx + 9);
+                act.trim();
+                s_sessionActivity = act;
+                Serial.print("[TJC] activity = ");
+                Serial.println(s_sessionActivity);
+                // tidak return, karena mungkin baris ini juga berisi digit ID, dll
+            }
+
+            // === kalau data == "do" → lookup Firebase ===
             if (data == "do")
             {
                 String name;
-                int userInputIDInt = userInputID.toInt();
+                String uid; // << ini penting! tempat buat outUid
+                int userInputIDInt = s_userInputID.toInt();
 
                 Serial.print("userInputID (String): ");
-                Serial.println(userInputID);
+                Serial.println(s_userInputID);
                 Serial.print("userInputIDInt (Integer): ");
                 Serial.println(userInputIDInt);
 
-                // lookup ke Firebase berdasarkan userInputID (String)
-                if (firebase_lookupUserName(userInputID, name))
+                if (firebase_lookupUserName(s_userInputID, name, uid))
                 {
                     Serial.print("[TJC] Firebase name = ");
                     Serial.println(name);
+                    Serial.print("[TJC] Firebase uid  = ");
+                    Serial.println(uid);
 
-                    // Simpan ke state user
                     s_userValid = true;
                     s_userName = name;
                     s_userNote = "Connected";
+                    s_userFirebaseUid = uid; // << simpan UID buat workout_finish()
 
-                    mqtt_set_user_code(userInputID);
-
-                    // Langsung apply sekali sekarang, biar user lihat hasil tanpa nunggu timer
+                    mqtt_set_user_code(s_userInputID);
                     applyState();
                 }
                 else
                 {
                     Serial.println("[TJC] Code not found / error");
-
-                    // Kalau gagal, anggap tidak ada user valid
                     s_userValid = false;
-
-                    // Error tetap bisa langsung ditampilkan (tidak dipersist oleh apply_last_state)
                     setText("nameText", "Code not found");
                     setText("noteText", "User not found");
+
+                    // kosongin ID biar user input ulang
+                    s_userInputID = "";
                 }
 
-                // Reset ID setelah 'do' (supaya input berikutnya mulai dari kosong)
-                userInputID = "";
+                return;
             }
-            else
+
+            // === selain "do", treat sebagai kumpulan digit ID (1–6) ===
+            for (int i = 0; i < data.length(); i++)
             {
-                // === selain "do", treat sebagai kumpulan digit ID (1–6) ===
-                for (int i = 0; i < data.length(); i++)
+                char incomingChar = data.charAt(i);
+                if (isValidInput(incomingChar))
                 {
-                    char incomingChar = data.charAt(i);
-
-                    // pakai helper yang sudah ada: valid hanya 1–6 :contentReference[oaicite:3]{index=3}
-                    if (isValidInput(incomingChar))
-                    {
-                        userInputID += incomingChar;
-                    }
-                    else
-                    {
-                        // kalau mau debug karakter aneh dari Nextion
-                        // DebugNextion
-                        // Serial.print("Karakter tidak valid: ");
-                        // Serial.println(incomingChar);
-                    }
+                    s_userInputID += incomingChar;
                 }
-
-                // Debug mirip referensi
-                Serial.print("Dari TJC: ");
-                Serial.println(data);
-                Serial.print("User Input ID (String): ");
-                Serial.println(userInputID);
             }
+
+            // Serial.print("Dari TJC: ");
+            // Serial.println(data);
+            Serial.print("User Input ID (String): ");
+            Serial.println(s_userInputID);
         }
     }
+}
+
+static void workout_start()
+{
+    if (!s_sessionActive)
+    {
+        s_sessionActive = true;
+        s_sessionAccumMs = 0;
+    }
+    s_sessionRunning = true;
+    s_sessionStartMs = millis();
+    Serial.println("[WO] start");
+}
+
+static void workout_stop()
+{
+    if (s_sessionActive && s_sessionRunning)
+    {
+        uint32_t now = millis();
+        s_sessionAccumMs += (now - s_sessionStartMs);
+        s_sessionRunning = false;
+        Serial.printf("[WO] stop, totalMs=%lu\n", (unsigned long)s_sessionAccumMs);
+    }
+}
+
+static void workout_finish()
+{
+    if (!s_sessionActive)
+        return;
+
+    // kalau masih running, tutup dulu
+    if (s_sessionRunning)
+    {
+        uint32_t now = millis();
+        s_sessionAccumMs += (now - s_sessionStartMs);
+        s_sessionRunning = false;
+    }
+
+    uint32_t durationMs = s_sessionAccumMs;
+    Serial.printf("[WO] finish, durationMs=%lu, activity=%s\n",
+                  (unsigned long)durationMs,
+                  s_sessionActivity.c_str());
+
+    // Estimasi kalori total berdasarkan kcal/min terakhir
+    float durationMin = durationMs / 60000.0f;
+    float totalKcal = s_kcal * durationMin; // s_kcal dari IC (kcal/min)
+
+    // Sementara pakai s_userInputID sebagai UID & userInputId (bisa dipisah nanti)
+    if (s_userInputID.length() > 0)
+    {
+        firebase_logWorkoutAsync(
+            s_userFirebaseUid,
+            s_userInputID, // userInputId
+            durationMs,
+            s_sessionActivity,
+            s_kcal);
+    }
+    else
+    {
+        Serial.println("[WO] WARNING: s_userInputID kosong, tidak kirim ke Firebase");
+    }
+
+    // reset session
+    s_sessionActive = false;
+    s_sessionRunning = false;
+    s_sessionAccumMs = 0;
 }
 
 // void tjc_poll()

@@ -84,7 +84,7 @@ static void doZero()
 {
     Serial.println(F("[ZERO] Mulai... pastikan dua port setara tekanan"));
     float sum = 0.0f;
-    const int N = 1500; // banyak sample utk zero
+    const int N = 2000; // banyak sample utk zero
     for (int i = 0; i < N; ++i)
     {
         sum += ads.readDiffVoltFiltered();

@@ -1,3 +1,4 @@
+#include <time.h>
 #include <Arduino.h>
 #include <Wire.h>
 #include <WiFi.h>
@@ -29,7 +30,7 @@ String mqttTopic;
 String currentUserCode;
 
 // ===================== MQTT CONFIG =====================
-const char *MQTT_SERVER = "test.mosquitto.org"; // ubah sesuai broker kamu
+const char *MQTT_SERVER = "broker.mqtt.cool"; // ubah sesuai broker kamu
 const int MQTT_PORT = 1883;
 
 // ===================== UID GENERATOR =====================
@@ -55,6 +56,42 @@ void mqtt_set_user_code(const String &code)
     mqttTopic = "indirect_calorimetry/" + code + "/calorie";
 
     Serial.printf("[MQTT] Topic updated to: %s\n", mqttTopic.c_str());
+}
+
+void initTime()
+{
+    const long gmtOffset_sec = 0; // kita simpan ke Firestore dalam UTC (Z)
+    const int daylightOffset_sec = 0;
+
+    configTime(gmtOffset_sec, daylightOffset_sec,
+               "pool.ntp.org", "time.nist.gov");
+
+    Serial.println("[TIME] Waiting for NTP...");
+
+    time_t now;
+    struct tm timeinfo;
+    int retry = 0;
+    const int retry_max = 10;
+
+    do
+    {
+        delay(1000);
+        time(&now);
+        gmtime_r(&now, &timeinfo);
+        retry++;
+    } while (timeinfo.tm_year < (2020 - 1900) && retry < retry_max);
+
+    if (timeinfo.tm_year >= (2020 - 1900))
+    {
+        char buf[40];
+        strftime(buf, sizeof(buf), "%Y-%m-%dT%H:%M:%SZ", &timeinfo);
+        Serial.print("[TIME] NTP synced: ");
+        Serial.println(buf);
+    }
+    else
+    {
+        Serial.println("[TIME] NTP sync failed, still using epoch");
+    }
 }
 
 void initUID()
@@ -273,6 +310,8 @@ void setup()
     wm.autoConnect("ICalorimetry_AP");
     Serial.print("[WiFi] Connected. IP: ");
     Serial.println(WiFi.localIP());
+
+    initTime();
 
     // --- MQTT Setup ---
     mqttClient.setServer(MQTT_SERVER, MQTT_PORT);

@@ -121,6 +121,11 @@ void IndirectCalorimetry::finalizeMinuteIfReady()
 
     // Minute volume (VE) sudah dalam L/min
     float VE = minute_VE_L_min_;
+    if (VE > 1)
+    {
+        VE *= 3;
+    }
+
     float VO2 = VE * (FiO2_ - FeO2_avg * haldane_ratio);
     float VCO2 = VE * (FeCO2_avg - FiCO2_);
 
