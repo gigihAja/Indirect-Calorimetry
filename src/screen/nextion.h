@@ -16,3 +16,5 @@ void tjc_update_from_ic(const CalorimetryResult *result, bool hasResult);
 
 // Paksa kirim ulang state terakhir ke layar (misalnya dipanggil periodik dari task).
 void tjc_apply_last_state();
+
+void tjc_debug(const String &msg);

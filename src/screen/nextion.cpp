@@ -16,6 +16,10 @@ static float s_vo2 = 0.0f;
 static float s_vco2 = 0.0f;
 static float s_ve = 0.0f;
 
+// ===================== DEBUG CHANNEL =====================
+static String s_debugLastMsg;
+static bool s_debugDirty = false;
+
 // ===================== STATE USER (HASIL LOOKUP FIREBASE) =====================
 static bool s_userValid = false;
 static String s_userName;
@@ -47,6 +51,14 @@ static void sendRaw(const String &cmd)
     // DebugNextion
     // Serial.print("[TJC TX] ");
     // Serial.println(cmd);
+}
+
+void tjc_debug(const String &msg)
+{
+    s_debugLastMsg = msg;
+    s_debugDirty = true;
+
+    Serial.println(msg);
 }
 
 static void setText(const String &obj, const String &text)
@@ -240,6 +252,12 @@ void tjc_poll()
             // Serial.println(data);
             Serial.print("User Input ID (String): ");
             Serial.println(s_userInputID);
+        }
+        // ==== SEND DEBUG TO NEXTION ====
+        if (s_debugDirty)
+        {
+            setText("globalText", s_debugLastMsg);
+            s_debugDirty = false; // kirim sekali saja
         }
     }
 }
